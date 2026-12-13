@@ -1,6 +1,7 @@
 import os
 import io
 import re
+import time
 import datetime
 import requests
 import pandas as pd
@@ -8,27 +9,33 @@ import yfinance as yf
 
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL")
 
-def get_nikkei225_tickers():
-    url = "https://ja.wikipedia.org/wiki/%E6%97%A5%E7%B5%8C%E5%B9%B3%E5%9D%87%E6%A0%AA%E4%BE%A1"
+def get_all_jpx_tickers():
+    """JPX（日本取引所グループ）公式のExcelから東証上場全銘柄を取得する"""
+    url = "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls"
     headers = {"User-Agent": "Mozilla/5.0"}
     res = requests.get(url, headers=headers)
-    # StringIOで包むことでpandasのOSErrorを回避
-    tables = pd.read_html(io.StringIO(res.text))
+    res.raise_for_status()
+    
+    df = pd.read_excel(io.BytesIO(res.content))
     
     tickers = {}
-    for df in tables:
-        cols = [str(c) for c in df.columns]
-        if any("証券コード" in c for c in cols):
-            code_col = [c for c in df.columns if "証券コード" in str(c)][0]
-            name_col = [c for c in df.columns if "銘柄" in str(c)][0]
-            for _, row in df.iterrows():
-                code = str(row[code_col]).strip()
-                # 4桁の数字、または285Aのような英数字4桁の証券コードに対応
-                if re.match(r"^[0-9A-Z]{4}$", code):
-                    tickers[f"{code}.T"] = str(row[name_col]).strip()
+    for _, row in df.iterrows():
+        code = str(row["コード"]).strip()
+        name = str(row["銘柄名"]).strip()
+        market = str(row["市場・商品区分"]).strip()
+        
+        # ETF・REIT・出資証券などを除外し、内国株式（プライム・スタンダード・グロース等）を対象にする
+        if "内国株式" not in market:
+            continue
+            
+        # 4桁の数字、または英数字4桁（例: 285A）の証券コードに対応
+        if re.match(r"^[0-9A-Z]{4}$", code):
+            tickers[f"{code}.T"] = f"{name} ({market.replace('（内国株式）', '')})"
+            
     return tickers
 
 def is_bullish_doji(row):
+    """1本のローソク足が『やや陽線（0〜+1%）の十字線』か判定する"""
     o = float(row["Open"])
     h = float(row["High"])
     l = float(row["Low"])
@@ -56,64 +63,88 @@ def is_bullish_doji(row):
         
     return True
 
+def send_discord_messages(header, lines):
+    """Discordの文字数制限（2000文字）に引っかからないよう分割して送信する"""
+    if not WEBHOOK_URL:
+        return
+        
+    current_msg = header
+    for line in lines:
+        if len(current_msg) + len(line) + 2 > 1900:
+            requests.post(WEBHOOK_URL, json={"content": current_msg})
+            time.sleep(1)
+            current_msg = ""
+        current_msg += line + "\n"
+        
+    if current_msg.strip():
+        requests.post(WEBHOOK_URL, json={"content": current_msg})
+
 def main():
-    tickers = get_nikkei225_tickers()
+    tickers = get_all_jpx_tickers()
     if not tickers:
         print("銘柄リストの取得に失敗しました。")
         return
 
-    print(f"{len(tickers)}銘柄の月足データを取得中...")
-    data = yf.download(
-        list(tickers.keys()),
-        period="4mo",
-        interval="1mo",
-        group_by="ticker",
-        progress=False,
-        threads=True
-    )
+    all_keys = list(tickers.keys())
+    total = len(all_keys)
+    print(f"東証上場 {total}銘柄の月足データを取得中...")
 
-    matched = []
     jst = datetime.timezone(datetime.timedelta(hours=9))
     today = datetime.datetime.now(jst).date()
     current_ym = today.strftime("%Y-%m")
 
-    for ticker, name in tickers.items():
+    matched = []
+    chunk_size = 200  # 200銘柄ずつ分割して安定取得
+
+    for i in range(0, total, chunk_size):
+        chunk = all_keys[i:i + chunk_size]
+        print(f"進捗: {min(i + chunk_size, total)} / {total} 銘柄処理中...")
         try:
-            df = data[ticker].dropna(subset=["Open", "High", "Low", "Close"])
-            df = df[df.index.strftime("%Y-%m") <= current_ym]
-            
-            if len(df) < 2:
-                continue
-                
-            prev_month = df.iloc[-2]
-            curr_month = df.iloc[-1]
-            
-            if is_bullish_doji(prev_month) and is_bullish_doji(curr_month):
-                p_pct = ((curr_month["Close"] - curr_month["Open"]) / curr_month["Open"]) * 100
-                p_prev_pct = ((prev_month["Close"] - prev_month["Open"]) / prev_month["Open"]) * 100
-                ym1 = prev_month.name.strftime("%Y/%m")
-                ym2 = curr_month.name.strftime("%Y/%m")
-                code_num = ticker.replace(".T", "")
-                matched.append(
-                    f"・**{code_num} {name}**\n"
-                    f"  └ {ym1}: +{p_prev_pct:.2f}% / {ym2}: +{p_pct:.2f}% (終値: {curr_month['Close']:,.0f}円)"
-                )
-        except Exception:
+            data = yf.download(
+                chunk,
+                period="4mo",
+                interval="1mo",
+                group_by="ticker",
+                progress=False,
+                threads=True
+            )
+        except Exception as e:
+            print(f"チャンク取得エラー: {e}")
             continue
 
-    header = f"📊 **【日経225】月足2本連続 十字線アラート（{current_ym}末確定）**\n条件：実体 0〜+1.0% の陽線＋上下ヒゲ\n\n"
-    if matched:
-        body_text = "\n".join(matched)
-    else:
-        body_text = "今月は条件に該当する銘柄はありませんでした。"
+        for ticker in chunk:
+            name = tickers[ticker]
+            try:
+                df = data[ticker].dropna(subset=["Open", "High", "Low", "Close"])
+                df = df[df.index.strftime("%Y-%m") <= current_ym]
+                
+                if len(df) < 2:
+                    continue
+                    
+                prev_month = df.iloc[-2]
+                curr_month = df.iloc[-1]
+                
+                if is_bullish_doji(prev_month) and is_bullish_doji(curr_month):
+                    p_pct = ((curr_month["Close"] - curr_month["Open"]) / curr_month["Open"]) * 100
+                    p_prev_pct = ((prev_month["Close"] - prev_month["Open"]) / prev_month["Open"]) * 100
+                    ym1 = prev_month.name.strftime("%Y/%m")
+                    ym2 = curr_month.name.strftime("%Y/%m")
+                    code_num = ticker.replace(".T", "")
+                    matched.append(
+                        f"・**{code_num} {name}**\n"
+                        f"  └ {ym1}: +{p_prev_pct:.2f}% / {ym2}: +{p_pct:.2f}% (終値: {curr_month['Close']:,.0f}円)"
+                    )
+            except Exception:
+                continue
+        time.sleep(1)  # API制限回避のための小休止
 
-    message = header + body_text
-    print(message)
+    header = f"📊 **【東証全上場銘柄（{total}社）】月足2本連続 十字線アラート（{current_ym}末確定）**\n条件：実体 0〜+1.0% の陽線＋上下ヒゲ\n\n"
+    if not matched:
+        matched = ["今月は条件に該当する銘柄はありませんでした。"]
 
-    if WEBHOOK_URL:
-        payload = {"content": message, "text": message}
-        res = requests.post(WEBHOOK_URL, json=payload)
-        print(f"Webhook送信ステータス: {res.status_code}")
+    print(header + "\n".join(matched))
+    send_discord_messages(header, matched)
+    print(f"完了！該当銘柄数: {len(matched)}件")
 
 if __name__ == "__main__":
     main()
