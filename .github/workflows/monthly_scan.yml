@@ -1,0 +1,57 @@
+name: Monthly Nikkei225 Doji Scan
+
+on:
+  schedule:
+    - cron: '0 9 28-31 * *'
+  workflow_dispatch:
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check if today is the last business day of the month (JST)
+        id: check_date
+        if: github.event_name == 'schedule'
+        run: |
+          python3 -c "
+          import datetime, calendar, urllib.request
+
+          jst = datetime.timezone(datetime.timedelta(hours=9))
+          today = datetime.datetime.now(jst).date()
+          last_day = calendar.monthrange(today.year, today.month)[1]
+
+          url = 'https://www8.cao.go.jp/chosei/shukujitsu/syukujitsu.csv'
+          res = urllib.request.urlopen(url).read().decode('cp932')
+          holidays = set()
+          for line in res.splitlines()[1:]:
+              d_str = line.split(',')[0]
+              y, m, d = map(int, d_str.split('/'))
+              holidays.add(datetime.date(y, m, d))
+
+          d = datetime.date(today.year, today.month, last_day)
+          while d.weekday() >= 5 or d in holidays or (d.month == 12 and d.day == 31):
+              d -= datetime.timedelta(days=1)
+
+          print(f'Today: {today}, Last Business Day: {d}')
+          if today != d:
+              print('本日は最終営業日ではないためスキップします。')
+              exit(1)
+          "
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+
+      - name: Run Doji Scanner
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+        run: |
+          python check_doji.py
