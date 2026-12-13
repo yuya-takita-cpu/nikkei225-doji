@@ -1,4 +1,6 @@
 import os
+import io
+import re
 import datetime
 import requests
 import pandas as pd
@@ -10,17 +12,19 @@ def get_nikkei225_tickers():
     url = "https://ja.wikipedia.org/wiki/%E6%97%A5%E7%B5%8C%E5%B9%B3%E5%9D%87%E6%A0%AA%E4%BE%A1"
     headers = {"User-Agent": "Mozilla/5.0"}
     res = requests.get(url, headers=headers)
-    tables = pd.read_html(res.text)
+    # StringIOで包むことでpandasのOSErrorを回避
+    tables = pd.read_html(io.StringIO(res.text))
     
     tickers = {}
     for df in tables:
         cols = [str(c) for c in df.columns]
-        if any("コード" in c or "証券コード" in c for c in cols):
-            code_col = [c for c in df.columns if "コード" in str(c)][0]
-            name_col = [c for c in df.columns if "銘柄" in str(c) or "社名" in str(c)][0]
+        if any("証券コード" in c for c in cols):
+            code_col = [c for c in df.columns if "証券コード" in str(c)][0]
+            name_col = [c for c in df.columns if "銘柄" in str(c)][0]
             for _, row in df.iterrows():
                 code = str(row[code_col]).strip()
-                if code.isdigit() and len(code) == 4:
+                # 4桁の数字、または285Aのような英数字4桁の証券コードに対応
+                if re.match(r"^[0-9A-Z]{4}$", code):
                     tickers[f"{code}.T"] = str(row[name_col]).strip()
     return tickers
 
@@ -36,14 +40,17 @@ def is_bullish_doji(row):
     body = c - o
     body_pct = (body / o) * 100.0
     
+    # 条件1: 0% 〜 +1.0% の陽線（同時線含む）
     if not (0.0 <= body_pct <= 1.0):
         return False
         
+    # 条件2: 上ヒゲ・下ヒゲがともにある
     upper_shadow = h - c
     lower_shadow = o - l
     if upper_shadow <= 0 or lower_shadow <= 0:
         return False
         
+    # 条件3: 上下ヒゲの合計が実体の2倍以上
     if (upper_shadow + lower_shadow) < (body * 2):
         return False
         
@@ -66,7 +73,8 @@ def main():
     )
 
     matched = []
-    today = datetime.date.today()
+    jst = datetime.timezone(datetime.timedelta(hours=9))
+    today = datetime.datetime.now(jst).date()
     current_ym = today.strftime("%Y-%m")
 
     for ticker, name in tickers.items():
