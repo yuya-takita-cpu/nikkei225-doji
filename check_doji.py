@@ -6,17 +6,35 @@ import datetime
 import requests
 import pandas as pd
 import yfinance as yf
+from bs4 import BeautifulSoup
+from urllib.parse import urljoin
 
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL")
 
 def get_all_jpx_tickers():
-    """JPX（日本取引所グループ）公式のExcelから東証上場全銘柄を取得する"""
-    url = "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls"
+    """JPXの統計ページから最新の東証上場銘柄一覧Excelのリンクを自動取得して読み込む"""
+    page_url = "https://www.jpx.co.jp/markets/statistics-equities/misc/01.html"
     headers = {"User-Agent": "Mozilla/5.0"}
-    res = requests.get(url, headers=headers)
+    res = requests.get(page_url, headers=headers)
     res.raise_for_status()
+    res.encoding = res.apparent_encoding
+
+    soup = BeautifulSoup(res.text, "html.parser")
+    excel_url = None
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        if "data_j.xls" in href:
+            excel_url = urljoin(page_url, href)
+            break
+
+    if not excel_url:
+        raise ValueError("JPXページから銘柄一覧Excelのリンクが見つかりませんでした。")
+
+    print(f"銘柄一覧を取得中: {excel_url}")
+    xls_res = requests.get(excel_url, headers=headers)
+    xls_res.raise_for_status()
     
-    df = pd.read_excel(io.BytesIO(res.content))
+    df = pd.read_excel(io.BytesIO(xls_res.content))
     
     tickers = {}
     for _, row in df.iterrows():
@@ -136,7 +154,7 @@ def main():
                     )
             except Exception:
                 continue
-        time.sleep(1)  # API制限回避のための小休止
+        time.sleep(1)
 
     header = f"📊 **【東証全上場銘柄（{total}社）】月足2本連続 十字線アラート（{current_ym}末確定）**\n条件：実体 0〜+1.0% の陽線＋上下ヒゲ\n\n"
     if not matched:
