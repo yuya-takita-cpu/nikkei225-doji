@@ -10,6 +10,8 @@ from bs4 import BeautifulSoup
 from urllib.parse import urljoin
 
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL")
+LINE_TOKEN = os.environ.get("LINE_TOKEN")
+LINE_USER_ID = os.environ.get("LINE_USER_ID")
 
 def get_all_jpx_tickers():
     """JPXの統計ページから最新の東証上場銘柄一覧Excelのリンクを自動取得して読み込む"""
@@ -42,11 +44,9 @@ def get_all_jpx_tickers():
         name = str(row["銘柄名"]).strip()
         market = str(row["市場・商品区分"]).strip()
         
-        # ETF・REIT・出資証券などを除外し、内国株式（プライム・スタンダード・グロース等）を対象にする
         if "内国株式" not in market:
             continue
             
-        # 4桁の数字、または英数字4桁（例: 285A）の証券コードに対応
         if re.match(r"^[0-9A-Z]{4}$", code):
             tickers[f"{code}.T"] = f"{name} ({market.replace('（内国株式）', '')})"
             
@@ -65,27 +65,22 @@ def is_bullish_doji(row):
     body = c - o
     body_pct = (body / o) * 100.0
     
-    # 条件1: 0% 〜 +1.0% の陽線（同時線含む）
     if not (0.0 <= body_pct <= 1.0):
         return False
         
-    # 条件2: 上ヒゲ・下ヒゲがともにある
     upper_shadow = h - c
     lower_shadow = o - l
     if upper_shadow <= 0 or lower_shadow <= 0:
         return False
         
-    # 条件3: 上下ヒゲの合計が実体の2倍以上
     if (upper_shadow + lower_shadow) < (body * 2):
         return False
         
     return True
 
 def send_discord_messages(header, lines):
-    """Discordの文字数制限（2000文字）に引っかからないよう分割して送信する"""
     if not WEBHOOK_URL:
         return
-        
     current_msg = header
     for line in lines:
         if len(current_msg) + len(line) + 2 > 1900:
@@ -93,9 +88,38 @@ def send_discord_messages(header, lines):
             time.sleep(1)
             current_msg = ""
         current_msg += line + "\n"
-        
     if current_msg.strip():
         requests.post(WEBHOOK_URL, json={"content": current_msg})
+
+def send_line_messages(header, lines):
+    """LINE Messaging APIでプッシュ通知を送る（1通4500文字以内・最大5吹き出しまで1リクエストで送信）"""
+    if not (LINE_TOKEN and LINE_USER_ID):
+        return
+    url = "https://api.line.me/v2/bot/message/push"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {LINE_TOKEN}"
+    }
+    # LINE用に太字記号(**)を除去して読みやすく整形
+    clean_header = header.replace("**", "")
+    clean_lines = [l.replace("**", "") for l in lines]
+
+    chunks = []
+    current_msg = clean_header
+    for line in clean_lines:
+        if len(current_msg) + len(line) + 2 > 4500:
+            chunks.append(current_msg.strip())
+            current_msg = ""
+        current_msg += line + "\n"
+    if current_msg.strip():
+        chunks.append(current_msg.strip())
+
+    # 1回のAPIリクエストで最大5吹き出しまでまとめて送信（無料枠の節約）
+    for i in range(0, len(chunks), 5):
+        batch = [{"type": "text", "text": text} for text in chunks[i:i+5]]
+        res = requests.post(url, headers=headers, json={"to": LINE_USER_ID, "messages": batch})
+        print(f"LINE送信ステータス: {res.status_code}")
+        time.sleep(1)
 
 def main():
     tickers = get_all_jpx_tickers()
@@ -112,7 +136,7 @@ def main():
     current_ym = today.strftime("%Y-%m")
 
     matched = []
-    chunk_size = 200  # 200銘柄ずつ分割して安定取得
+    chunk_size = 200
 
     for i in range(0, total, chunk_size):
         chunk = all_keys[i:i + chunk_size]
@@ -162,6 +186,7 @@ def main():
 
     print(header + "\n".join(matched))
     send_discord_messages(header, matched)
+    send_line_messages(header, matched)
     print(f"完了！該当銘柄数: {len(matched)}件")
 
 if __name__ == "__main__":
