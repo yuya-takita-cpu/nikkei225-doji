@@ -11,10 +11,15 @@ jobs:
     steps:
       - name: Check if today is the last business day of the month (JST)
         id: check_date
-        if: github.event_name == 'schedule'
         run: |
           python3 -c "
-          import datetime, calendar, urllib.request
+          import os, datetime, calendar, urllib.request
+
+          if os.environ.get('EVENT_NAME') == 'workflow_dispatch':
+              print('手動テスト実行のため日付チェックをスキップして実行します。')
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                  f.write('run_scan=true\n')
+              exit(0)
 
           jst = datetime.timezone(datetime.timedelta(hours=9))
           today = datetime.datetime.now(jst).date()
@@ -33,24 +38,33 @@ jobs:
               d -= datetime.timedelta(days=1)
 
           print(f'Today: {today}, Last Business Day: {d}')
-          if today != d:
-              print('本日は最終営業日ではないためスキップします。')
-              exit(1)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              if today == d:
+                  f.write('run_scan=true\n')
+              else:
+                  print('本日は最終営業日ではないためスキップします。')
+                  f.write('run_scan=false\n')
           "
+        env:
+          EVENT_NAME: ${{ github.event_name }}
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        if: steps.check_date.outputs.run_scan == 'true'
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        if: steps.check_date.outputs.run_scan == 'true'
+        uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: Install dependencies
+        if: steps.check_date.outputs.run_scan == 'true'
         run: |
           pip install -r requirements.txt
 
-    - name: Run Doji Scanner
+      - name: Run Doji Scanner
+        if: steps.check_date.outputs.run_scan == 'true'
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           LINE_TOKEN: ${{ secrets.LINE_TOKEN }}
